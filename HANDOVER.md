@@ -1,6 +1,6 @@
 # HANDOVER — read this before touching anything
 
-State at handover: `main` = r223, deployed and live, tree clean.
+State at handover: `main` = r439, deployed and live, tree clean.
 Live: https://jozelazarevski.github.io/racing-shooter/
 
 ## THE ONE DEFECT THIS REPO KEEPS SHIPPING
@@ -4170,6 +4170,166 @@ at 1.5 u/s on the pristine base — the pace law, 4 u/s, is the shortcut
 detector and is untouched); test-climb / wedge-recovery / roadclear reds
 did not reproduce (noise); floats/on-road roster sweeps track base
 world-for-world.
+
+## r439 — THE SURFACES GET A FORM, NOT JUST A COLOUR
+
+Owner request: "Add procedural noise, normal map, roughness map, ambient
+occlusion."
+
+Procedural noise was already here — `noiseTile()` has painted three-octave
+value noise into the albedo of most painters for a long time. What was missing
+is everything downstream of colour. `MeshStandardMaterial` has carried
+`normalMap`, `roughnessMap` and `aoMap` slots the whole time and the game left
+all three empty on all 403 materials: the only mentions of those words in
+`src/` were in the two dispose routines that free them. A gravel road and a
+sheet of painted card lit identically.
+
+### ONE HEIGHT FIELD, THREE READINGS OF IT
+
+`src/textures.js` grows a surface-map generator. The maps are NOT derived from
+the painted texture, and that is the whole design decision:
+
+> **Do not Sobel the albedo.** The tempting shortcut reads dark PAINT as a
+> dent. The road's albedo carries dark dirt blotches and pale stones on a flat
+> surface, so a luminance-derived normal embosses the blotches into craters and
+> the stones into domes — and re-lights them wrongly the moment a theme
+> changes the palette.
+
+Instead a dedicated tiling height field is generated per surface kind, with the
+grain of the material being described (`ridged` folds each octave around its
+midpoint, which is what makes rock read as rock and not as porridge), and the
+three maps are three readings of that one field: central differences for the
+normal, a remap for roughness, and a two-radius neighbourhood occlusion for AO.
+They agree because they share a source.
+
+Wired to the surfaces that dominate the frame: the road, the cliff ribbons,
+both ground patches and three stone sites (road parapets, arch piers, tower).
+
+### FOUR WAYS THIS FAILS SILENTLY, ALL OF THEM CHECKED
+
+`tools-scratch/surfcheck.mjs` exists because every one of these looks "fine" on
+screen while being wrong, and two of them were live in the first cut.
+
+1. **Colour space.** These textures carry NUMBERS. `make()` tags its canvases
+   sRGB, which is right for albedo and corrupts data: a normal map decoded as
+   sRGB bends every normal toward the light, and a roughness of 0.5 is read as
+   0.21 — a surface asked to be matt comes out glossy. `makeData()` is `make()`
+   with `NoColorSpace`.
+2. **The aoMap UV channel.** three defaults `aoMap` to UV set 1. Nothing in
+   this game builds a second UV set, so an aoMap left on channel 1 samples
+   (0,0) for every vertex — a flat tint, not occlusion. `channel = 0`.
+3. **Tiling. THIS ONE WAS A REAL BUG and the probe caught it.** `repeat` is
+   sampler state on the TEXTURE, not on the material, so pointing two
+   materials at one memoised map and setting `repeat` for each in turn leaves
+   BOTH on whichever was written last. The near ground tiles 50.29x and the far
+   ground 32x on PINE VALLEY; the first cut silently gave both 32x and
+   stretched one texel of relief across the world. Fixed by memoising a CLONE
+   per distinct tiling — `Texture.clone()` shares `source` and three keys its
+   GPU uploads by source, so the clones cost one upload between them.
+4. **A shared program cache key.** `_facetGround` pins
+   `customProgramCacheKey = () => 'facetGround'`. A cache key is a promise that
+   two materials answering it compile to the same program, and adding a
+   roughness map changes the defines — so a mapped ground could have borrowed
+   an unmapped ground's program. The key now names the map set.
+
+### THE GROUND GETS NO NORMAL MAP, ON PURPOSE
+
+`_buildGround` is `flatShading: true` and its own comment calls the facet
+mosaic "the whole look". Flat shading takes the face normal from screen-space
+derivatives; a normal map then perturbs that per texel and smuggles smooth
+shading back into the one surface whose art direction is built on not having
+any. The ground takes roughness and occlusion, which do not touch the normal.
+`SURFACE_GRAIN.ground` carries `strength: 0` and `surfaceMaps()` returns a null
+normal for it.
+
+### COSTS, MEASURED, AND WHERE THEY LAND
+
+All of these are against pristine `origin/main` served on a second port, and
+all of them AFTER the RNG fix below — which matters, because until that landed
+the two builds were not rendering the same scene and no frame comparison
+between them meant anything.
+
+| | pristine | mapped | delta |
+|---|---|---|---|
+| first world build (5 runs each) | 7224 ms | 8075 ms | **+851 ms** |
+| map generation, cold | — | 405 ms | road 168, cliff 171, stone 38, ground 28 |
+| map generation, warm | — | **0 ms** | memoised per kind |
+| frame p50, CANYON RUN (3 alternating runs) | 477.5 ms | 511.5 ms | **+7.1%** |
+| textures | 39 | 47 | +8 |
+| programs | 62 | 64 | +2 |
+| draw calls / triangles | 1410 / 1279246 | 1410 / 1279246 | unchanged |
+
+Two readings that matter. The generation cost is paid ONCE per page, not per
+level: warm is 0 ms, so every later world in a session builds at base cost.
+And the frame figure is SwiftShader, the pessimal case — it runs texture
+fetches on the CPU. **It is not a phone number and must not be quoted as one.**
+P-PERF-01 is still open at 30-33 fps measured against a 60 fps target, and
+whether three extra fetches on a handful of large materials matters there is a
+question only a real device answers.
+
+An earlier cut measured +1034 ms on first build. Two fixes, both of which the
+repo had already learned elsewhere: the lattice hash was `Math.sin`-based
+(5.2 M transcendentals per 512 px kind — `_facetGround` carries the same
+"sine-free hash" lesson for the GPU side), and the roughness dither was a whole
+second lattice field used at a sixteenth of its amplitude and never
+interpolated. AO also builds at half resolution, since crease shadow is broad
+by nature and the normal map carries the fine detail. 1034 -> 772 ms.
+
+### THE ONE THAT ALMOST SHIPPED: A TEXTURE COSTS FOUR DICE ROLLS
+
+`test-shortcut` went red — "the world still has an edge: radius 1650 -> 2603
+after 3 s at full throttle outward", against 1309 on base. A material change
+had moved the car 1294 u. It reproduced bit-identically on every run, so it was
+not noise, and it was not timing either: that check is a fixed-step loop of
+180 x 1/60.
+
+`src/world/rng.js` says exactly why, and said it before this build started:
+
+> Rather than rewrite 302 call sites (and every helper outside this class, and
+> **textures.js on top**), the generator is swapped in for the DURATION OF
+> WORLD CONSTRUCTION and swapped back afterwards.
+
+`Math.random` IS A SEEDED MULBERRY32 WHILE A WORLD IS BUILDING, and every
+painter draws from that one stream. So does three: `generateUUID()` spends four
+draws per object, and a Texture costs one UUID for itself and one for its
+Source. Creating eight textures mid-build therefore advanced the shared stream
+by 15 draws, and every placement after that point landed somewhere else —
+FALKEN RIDGE's fence count 28 -> 23, its tyre stacks 3 -> 2, every
+carpet-foliage instance count, 284 scene children -> 279. The maps were fine.
+They just made the dice land differently, and one of the things downstream of
+those dice is whatever holds a car inside the rim.
+
+**Anything that creates a three object during world construction changes the
+world.** The maps are now built inside `offWorldRng()`, which swaps in a
+private stream and restores the seeded one in a `finally` — the same shape as
+`withSeed` in track.js. After it: 284 children, `mats 94`, `tris 1279246`, all
+three identical to base, and `test-shortcut` back to 1309 u.
+
+This is the trap to look for next in any rendering change. A build that adds a
+mesh, a material or a texture to a world and does not go through `offWorldRng`
+will silently reshuffle every world on the roster, and the symptom will show up
+somewhere that looks nothing like rendering.
+
+### THE LEVER, AND WHY IT IS BUILD-TIME ONLY
+
+`?surfacedetail=0` turns the whole set off, which is how to A/B the cost on a
+real device without a code change. `setSurfaceDetail()` is read when a world is
+BUILT and never while one is up, and that is not caution for its own sake:
+`_autoQuality` in main.js already learned this expensively, and its note
+records that switching the sun's shadow off mid-race "rewrites every material's
+program cache key, so three recompiles the ENTIRE scene inside one render call
+— measured at 1.2 s of dead screen". Adding or removing a normalMap changes the
+same defines. A quality step may never reach in and flip this.
+
+### PROBES
+
+- `tools-scratch/surfcheck.mjs` — colour space, aoMap channel, tiling-vs-albedo
+  and "did the filter match anything", per world. The acceptance test for any
+  change to the surface maps.
+- `tools-scratch/surfcost.mjs` — textures, programs, draw calls, triangles and
+  frame p50/p95 per world. Note its header: `info.render` reflects only the
+  LAST draw, which with a composer is the output pass's single fullscreen
+  triangle, so it turns `autoReset` off and accumulates a whole frame.
 
 ## r438 — THE FIX WAS ALREADY IN THE FILE, JUST NOT EVERYWHERE
 

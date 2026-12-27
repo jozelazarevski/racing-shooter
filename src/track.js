@@ -16,6 +16,7 @@ import {
   contactShadowTexture, horizonTexture, stoneTexture, junctionTexture,
   townhouseTexture, townhouseGlowTexture, roofTileTexture, ironRailTexture,
   townhouseAnchors, piazzaTexture, pavingTexture,
+  applySurfaceMaps,
 } from './textures.js';
 
 export const LEVELS = [
@@ -11745,6 +11746,18 @@ export class Track {
     mat.polygonOffset = true;
     mat.polygonOffsetFactor = -4;
     mat.polygonOffsetUnits = -4;
+    // FORM, not just colour. The albedo above paints ruts, aggregate and dirt;
+    // these give the surface a direction per texel, grit in the hollows and
+    // shadow in the creases, from one shared procedural height field.
+    // The relief is deliberately restrained on WET and SNOW: a wet road reads
+    // as wet through its low roughness and the env reflection, and embossing
+    // gravel through standing water fights that. Snow is a smooth blanket over
+    // the same ground — the ruts belong to the plough, which applySnowRoad
+    // already paints.
+    applySurfaceMaps(mat, 'road', {
+      normalScale: surf === 'wet' ? 0.35 : surf === 'snow' ? 0.3 : 1,
+      aoIntensity: surf === 'snow' ? 0.5 : 0.85,
+    });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = 'road';
     mesh.receiveShadow = true;
@@ -12187,9 +12200,16 @@ export class Track {
     geo.setAttribute('color', new THREE.BufferAttribute(cols, 3));
     geo.setIndex(idx);
     geo.computeVertexNormals();
-    const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({
+    const cmat = new THREE.MeshStandardMaterial({
       map: tex, roughness: 1, side: THREE.DoubleSide, vertexColors: true,
-    }));
+    });
+    // The rock face is the tallest thing beside the camera on every canyon and
+    // pass world, and it was a flat painted ribbon. Its grain is the ridged
+    // field — creased strata rather than soft blobs — and it carries the
+    // strongest relief and occlusion in the game, because a cliff is the one
+    // surface where that cannot be overdone.
+    applySurfaceMaps(cmat, 'cliff', { normalScale: 1, aoIntensity: 1 });
+    const mesh = new THREE.Mesh(geo, cmat);
     mesh.receiveShadow = true;
     this.group.add(mesh);
   }
@@ -14007,13 +14027,14 @@ export class Track {
     const LAT = S.lateral, H = S.height, MAX = S.max || 380;
     const geo = new THREE.BoxGeometry(3.4, H, 0.9);
     geo.translate(0, H / 2, 0);
-    const mesh = new THREE.InstancedMesh(
-      geo,
-      new THREE.MeshStandardMaterial({
-        map: stoneTexture(), roughness: 1, envMapIntensity: 0.4, vertexColors: false,
-      }),
-      MAX
-    );
+    const wallMat = new THREE.MeshStandardMaterial({
+      map: stoneTexture(), roughness: 1, envMapIntensity: 0.4, vertexColors: false,
+    });
+    // dressed masonry: shallower relief than rock, and the joints keep the
+    // occlusion. These blocks line the carriageway, so they are read at arm's
+    // length at speed — the one place a flat painted stone reads worst.
+    applySurfaceMaps(wallMat, 'stone', { normalScale: 0.9, aoIntensity: 0.9 });
+    const mesh = new THREE.InstancedMesh(geo, wallMat, MAX);
     mesh.castShadow = mesh.receiveShadow = true;
     const m4 = new THREE.Matrix4(), q = new THREE.Quaternion();
     const up = new THREE.Vector3(0, 1, 0), col = new THREE.Color();
@@ -24017,9 +24038,10 @@ export class Track {
     const w = this.widthAt(mid);
     const lat = w + 1.5 + CAR_R + 0.3;                  // pier centre
     const clear = 6.4;                                  // soffit height
-    const stone = this._archStoneMat || (this._archStoneMat = new THREE.MeshStandardMaterial({
-      map: stoneTexture(), roughness: 0.92, envMapIntensity: 0.35,
-    }));
+    const stone = this._archStoneMat || (this._archStoneMat = applySurfaceMaps(
+      new THREE.MeshStandardMaterial({
+        map: stoneTexture(), roughness: 0.92, envMapIntensity: 0.35,
+      }), 'stone', { normalScale: 0.9, aoIntensity: 0.9 }));
     // one facade material for BOTH gateways — a fresh pair of 192x256 canvases
     // per arch is pure waste, and disposeSubtree frees a shared material once
     const faceMat = this._archFaceMat || (this._archFaceMat = new THREE.MeshStandardMaterial({
@@ -24120,9 +24142,9 @@ export class Track {
     }
     if (!at) return;
     const y = this.terrainHeight(at.x, at.z) - 0.6;
-    const stone = new THREE.MeshStandardMaterial({
+    const stone = applySurfaceMaps(new THREE.MeshStandardMaterial({
       map: stoneTexture(), roughness: 0.92, envMapIntensity: 0.35,
-    });
+    }), 'stone', { normalScale: 0.9, aoIntensity: 0.9 });
     const g = new THREE.Group();
     const shaft = new THREE.Mesh(new THREE.BoxGeometry(7.4, 30, 7.4), stone);
     shaft.position.y = 15;
@@ -24313,6 +24335,16 @@ export class Track {
       // attribute and no extra draw call.
       map: gtex, vertexColors: true, roughness: 1, metalness: 0, flatShading: true,
     });
+    // Roughness and occlusion only. NO NORMAL MAP, on purpose: `flatShading`
+    // above takes the face normal from screen-space derivatives and the comment
+    // beside it calls the facet mosaic "the whole look" — a normal map would
+    // perturb that face normal per texel and smuggle smooth shading back into
+    // the one surface whose art direction is built on not having any.
+    // Both ground meshes get the same treatment, and they must: `_facetGround`
+    // pins a fixed `customProgramCacheKey`, so two ground materials with
+    // DIFFERENT map sets would answer with the same key and three would hand one
+    // of them the other's compiled program.
+    applySurfaceMaps(mat, 'ground', { aoIntensity: 0.7 });
     this._facetGround(mat, SEG / REPEAT);
     const ground = new THREE.Mesh(geo, mat);
     ground.name = 'terrain-near';   // r381: suites derive the lattice from this mesh's own parameters
@@ -24410,6 +24442,9 @@ export class Track {
     const mat = new THREE.MeshStandardMaterial({
       map: gtex, vertexColors: true, roughness: 1, metalness: 0, flatShading: true,
     });
+    // same map set as the near patch — see the note there on the shared
+    // program cache key
+    applySurfaceMaps(mat, 'ground', { aoIntensity: 0.7 });
     this._facetGround(mat, seg / REPEAT);
     this.group.add(new THREE.Mesh(geo, mat));
   }
@@ -24482,8 +24517,15 @@ export class Track {
               uScreeMax * smoothstep(uScreeRange.x, uScreeRange.y, slope));
           }`);
     };
-    // distinct key so this program is not shared with plain ground materials
-    mat.customProgramCacheKey = () => 'facetGround';
+    // Distinct key so this program is not shared with plain ground materials —
+    // and the key must name the MAP SET too. A cache key is a promise that two
+    // materials answering it compile to the same program; adding a roughness or
+    // ao map changes the defines, so a bare 'facetGround' would let a mapped
+    // ground borrow an unmapped ground's program (or the reverse) and render
+    // with the wrong shader. Cheap to state, silent and baffling to debug.
+    const mapKey = (mat.roughnessMap ? 'R' : '') + (mat.aoMap ? 'A' : '')
+      + (mat.normalMap ? 'N' : '');
+    mat.customProgramCacheKey = () => 'facetGround' + mapKey;
   }
 
   _buildSky() {
