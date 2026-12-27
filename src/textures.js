@@ -80,6 +80,421 @@ function noiseOverlay(g, w, h, alpha = 0.12, op = 'overlay') {
   g.restore();
 }
 
+// ---------- PBR SURFACE MAPS, DERIVED FROM PROCEDURAL NOISE ----------
+//
+// Every painter above produces ALBEDO: what colour a surface is. None of them
+// said anything about its FORM — which way it faces texel by texel, where it is
+// polished and where it is matt, and which crevices the sky cannot reach. The
+// standard material has had `normalMap`, `roughnessMap` and `aoMap` slots all
+// along and the whole game left them empty, so a gravel road and a sheet of
+// painted card lit identically.
+//
+// These build all three from ONE procedural height field, which is the only
+// honest way to do it:
+//
+//   DO NOT DERIVE A NORMAL MAP FROM THE ALBEDO. The tempting shortcut is to
+//   Sobel the painted texture's luminance, and it is wrong on its face: it
+//   reads dark PAINT as a dent. The road's albedo carries dark dirt blotches
+//   and pale stones on a flat surface, so a luminance normal would emboss the
+//   blotches into craters and the stones into domes, all of them lit from the
+//   wrong side when the palette changes. The height field is generated
+//   separately, from noise with the grain of the material being described, and
+//   the three maps are three readings of that one field. They agree because
+//   they share a source.
+//
+// COLOUR SPACE IS NOT A DETAIL HERE. These textures carry NUMBERS, not colour.
+// `make()` tags its canvases sRGB, which is right for albedo and corrupts data:
+// a normal map decoded as sRGB bends every normal toward the light, and a
+// roughness of 0.5 is read as 0.21 — a surface asked to be matt comes out
+// glossy. `makeData()` is `make()` with `NoColorSpace`, and every map below
+// goes through it.
+
+/** `make()` for DATA textures. Same canvas, no colour-space tag. */
+function makeData(w, h, draw) {
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  draw(c.getContext('2d'), w, h);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.NoColorSpace;
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  return t;
+}
+
+/** Tiling multi-octave value noise as a Float32Array height field in 0..1.
+ *
+ *  Same lattice scheme as `noiseTile()` — cell counts divide the tile so every
+ *  octave wraps and the field is seamless — but returned as NUMBERS rather than
+ *  a canvas, because the three maps below need to read neighbours and sample a
+ *  disc, which pixel data cannot do without a decode per tap.
+ *
+ *  `ridged` folds each octave around its midpoint (1 - |2v - 1|), which turns
+ *  smooth blobs into creased ridges: that is what makes rock read as rock
+ *  rather than as porridge.
+ */
+function heightField(size, spec = {}) {
+  const { octaves = 4, baseCells = 4, gain = 0.5, lacunarity = 2,
+    ridged = 0, seed = 1 } = spec;
+  // SINE-FREE HASH, and not for elegance: the sin() form costs ~1.7 s of level
+  // build here. This field is evaluated `size * size * octaves` times and each
+  // evaluation takes four lattice samples — 5.2 M transcendentals per 512 px
+  // kind, measured at +1.73 s on time-to-track-ready (7.48 s -> 9.21 s) before
+  // this change. An integer mix is a handful of ALU ops and bit shifts, exact
+  // in int32, and gives the same class of white noise. `_facetGround` already
+  // carries the same lesson for the same reason on the GPU side.
+  const rand = (ix, iy, s) => {
+    let h = (Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(s, 1274126177)) | 0;
+    h = Math.imul(h ^ (h >>> 13), 1274126177) | 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const fade = (t) => t * t * (3 - 2 * t);
+  const octave = (x, y, cells, s) => {
+    const gx = (x / size) * cells, gy = (y / size) * cells;
+    const x0 = Math.floor(gx), y0 = Math.floor(gy);
+    const fx = fade(gx - x0), fy = fade(gy - y0);
+    const xa = ((x0 % cells) + cells) % cells, ya = ((y0 % cells) + cells) % cells;
+    const xb = (xa + 1) % cells, yb = (ya + 1) % cells;
+    const a = rand(xa, ya, s), b = rand(xb, ya, s);
+    const d = rand(xa, yb, s), e = rand(xb, yb, s);
+    return (a * (1 - fx) + b * fx) * (1 - fy) + (d * (1 - fx) + e * fx) * fy;
+  };
+  const H = new Float32Array(size * size);
+  let lo = Infinity, hi = -Infinity;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let v = 0, amp = 1, norm = 0, cells = baseCells;
+      for (let o = 0; o < octaves; o++) {
+        // cell counts must stay integers AND divide the tile, or the octave
+        // stops wrapping and a seam appears down the middle of every surface
+        const c = Math.max(1, Math.round(cells));
+        let n = octave(x, y, c, seed + o * 13);
+        if (ridged) n = (1 - Math.abs(2 * n - 1)) * ridged + n * (1 - ridged);
+        v += n * amp; norm += amp;
+        amp *= gain; cells *= lacunarity;
+      }
+      v /= norm;
+      H[y * size + x] = v;
+      if (v < lo) lo = v; if (v > hi) hi = v;
+    }
+  }
+  // stretch to the full 0..1 range: an un-normalised fBm clusters around 0.5
+  // and every map derived from it comes out flat and grey
+  const span = hi - lo || 1;
+  for (let i = 0; i < H.length; i++) H[i] = (H[i] - lo) / span;
+  return H;
+}
+
+/** Tangent-space normal map by central differences on the height field.
+ *  Wraps at the edges, so the map tiles as seamlessly as its source. */
+function normalFromHeight(H, size, strength) {
+  return makeData(size, size, (g) => {
+    const img = g.createImageData(size, size);
+    const at = (x, y) => H[(((y % size) + size) % size) * size + (((x % size) + size) % size)];
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        // central difference, not forward: a forward difference shifts the
+        // whole map half a texel and lights the surface off-centre
+        const dx = (at(x + 1, y) - at(x - 1, y)) * strength;
+        const dy = (at(x, y + 1) - at(x, y - 1)) * strength;
+        // normalise (-dx, -dy, 1) into the 0..1 encoding three expects
+        const len = Math.hypot(dx, dy, 1) || 1;
+        const o = (y * size + x) * 4;
+        img.data[o] = Math.round((-dx / len * 0.5 + 0.5) * 255);
+        img.data[o + 1] = Math.round((-dy / len * 0.5 + 0.5) * 255);
+        img.data[o + 2] = Math.round((1 / len * 0.5 + 0.5) * 255);
+        img.data[o + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+  });
+}
+
+/** Roughness from the same field. `peakGloss` > 0 polishes the high ground and
+ *  leaves grit in the hollows — which is what wear does to a real surface: a
+ *  cobble's crown is burnished by tyres and its joint stays matt. Negative
+ *  inverts it, for surfaces whose hollows hold water. */
+function roughnessFromHeight(H, size, spec = {}) {
+  const { base = 0.85, range = 0.25, peakGloss = 1, grain = 0.06, seed = 7 } = spec;
+  // The grain is a per-texel DITHER of about +-0.06 that stops the roughness
+  // banding into visible steps. It used to be a second full lattice field —
+  // two octaves over the whole tile, four hashes a texel, 2.1 M of them at
+  // 512 px — to produce noise that is then used at a sixteenth of its
+  // amplitude and never interpolated. One hash per texel is the same dither
+  // for an eighth of the work.
+  const dither = (i) => {
+    let h = Math.imul(i ^ seed, 2246822519) | 0;
+    h = Math.imul(h ^ (h >>> 15), 3266489917) | 0;
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  return makeData(size, size, (g) => {
+    const img = g.createImageData(size, size);
+    for (let i = 0; i < H.length; i++) {
+      let v = base - (H[i] - 0.5) * 2 * range * peakGloss;
+      if (grain > 0) v += (dither(i) - 0.5) * 2 * grain;
+      const n = Math.max(0, Math.min(255, Math.round(v * 255)));
+      const o = i * 4;
+      img.data[o] = img.data[o + 1] = img.data[o + 2] = n;
+      img.data[o + 3] = 255;
+    }
+    g.putImageData(img, 0, 0);
+  });
+}
+
+/** Ambient occlusion by comparing each texel to the ground around it.
+ *
+ *  Proper AO needs the hemisphere; this is the height-field approximation —
+ *  sample a ring of neighbours at a few radii and ask how much of the
+ *  surrounding material stands ABOVE this texel. A texel at the bottom of a
+ *  crease has its whole neighbourhood above it and goes dark; a texel on a
+ *  crest has nothing above it and stays white. Two radii, because one radius
+ *  gives either crevice detail or broad valley shading and never both.
+ *
+ *  NOTE, so nobody hunts a missing effect: three's `aoMap` multiplies INDIRECT
+ *  light only — ambient and IBL. On a surface lit mostly by the key light it is
+ *  meant to be subtle, and `aoMapIntensity` is the dial.
+ */
+function aoFromHeight(H, size, spec = {}) {
+  const { radii = [2, 6], strength = 0.65, taps = 8 } = spec;
+  // OCCLUSION IS LOW-FREQUENCY, so it is built at HALF the field's resolution:
+  // the cost here is size^2 * radii * taps and halving the side quarters it.
+  // Crease shadow is broad by nature and the normal map carries the fine
+  // detail, so there is nothing at full res for this map to lose.
+  const step = 2, aoSize = Math.max(64, Math.floor(size / step));
+  const at = (x, y) => H[(((y * step % size) + size) % size) * size
+    + (((x * step % size) + size) % size)];
+  return makeData(aoSize, aoSize, (g) => {
+    const img = g.createImageData(aoSize, aoSize);
+    const dirs = [];
+    for (let t = 0; t < taps; t++) {
+      const a = (t / taps) * Math.PI * 2;
+      dirs.push([Math.cos(a), Math.sin(a)]);
+    }
+    for (let y = 0; y < aoSize; y++) {
+      for (let x = 0; x < aoSize; x++) {
+        const h0 = at(x, y);
+        let occ = 0, n = 0;
+        for (const r of radii) {
+          // radii are quoted in FULL-field texels, so they shrink with the map
+          const rr = Math.max(1, r / step);
+          for (const [dx, dy] of dirs) {
+            const hn = at(Math.round(x + dx * rr), Math.round(y + dy * rr));
+            // only material ABOVE this texel occludes it; scale by distance so
+            // a near wall shades more than a far one
+            occ += Math.max(0, hn - h0) / rr;
+            n++;
+          }
+        }
+        const v = 1 - Math.min(1, (occ / Math.max(1, n)) * aoSize * 0.08 * strength);
+        const o = (y * aoSize + x) * 4;
+        const q = Math.max(0, Math.min(255, Math.round(v * 255)));
+        img.data[o] = img.data[o + 1] = img.data[o + 2] = q;
+        img.data[o + 3] = 255;
+      }
+    }
+    g.putImageData(img, 0, 0);
+  });
+}
+
+// The grain of each surface the game actually dresses. These are the knobs the
+// look lives in, kept together so a tweak is one edit and not a hunt:
+//   res        map resolution. Normals carry the finest detail and get the most.
+//   octaves/baseCells/lacunarity/ridged   the height field's character.
+//   strength   normal-map relief. Too high and a flat road becomes corrugated.
+//   rough      base roughness and how far the field is allowed to swing it.
+//   ao         occlusion radii and strength.
+const SURFACE_GRAIN = {
+  // graded dirt and gravel: fine aggregate over broad ruts and compaction
+  road:   { res: 512, field: { octaves: 5, baseCells: 8, gain: 0.52, ridged: 0.15 },
+            strength: 26, rough: { base: 0.93, range: 0.14, peakGloss: 1, grain: 0.07 },
+            ao: { radii: [2, 7], strength: 0.7 } },
+  // rock face: creased strata, the sharpest relief in the game
+  cliff:  { res: 512, field: { octaves: 5, baseCells: 5, gain: 0.55, ridged: 0.65, seed: 4 },
+            strength: 46, rough: { base: 0.95, range: 0.12, peakGloss: 0.6, grain: 0.05 },
+            ao: { radii: [2, 8], strength: 0.95 } },
+  // dressed masonry: blockier, shallower, joints hold the shadow
+  stone:  { res: 256, field: { octaves: 4, baseCells: 6, gain: 0.5, ridged: 0.4, seed: 9 },
+            strength: 30, rough: { base: 0.9, range: 0.16, peakGloss: 1, grain: 0.05 },
+            ao: { radii: [2, 6], strength: 0.85 } },
+  // open ground. NO NORMAL MAP IS BUILT FOR THIS ONE — see surfaceMaps().
+  ground: { res: 256, field: { octaves: 4, baseCells: 4, gain: 0.5, seed: 17 },
+            strength: 0, rough: { base: 0.97, range: 0.1, peakGloss: 0.7, grain: 0.05 },
+            ao: { radii: [3, 9], strength: 0.55 } },
+};
+
+/** Build (and memoise) the surface maps for one material kind.
+ *
+ *  Returns `{ normalMap, roughnessMap, aoMap }`; `normalMap` is null for a kind
+ *  whose grain sets `strength: 0`. THE GROUND IS EXACTLY THAT CASE AND IT IS
+ *  DELIBERATE: `_buildGround` is `flatShading: true` and its own comment calls
+ *  the facet mosaic "the whole look". Flat shading takes the face normal from
+ *  screen-space derivatives of the view position; a normal map then perturbs
+ *  that face normal per texel and smuggles smooth shading back into the one
+ *  surface whose art direction is built on not having any. The ground still
+ *  gets roughness and occlusion, which do not touch the normal.
+ *
+ *  Memoised per kind: these are a few hundred thousand noise evaluations each,
+ *  they do not vary per level, and every world rebuild would otherwise pay for
+ *  them again.
+ */
+/** Build `fn`'s objects WITHOUT drawing from the world's seeded RNG.
+ *
+ *  THIS IS LOAD-BEARING, and the reason is in `src/world/rng.js`: world
+ *  construction swaps `Math.random` for a seeded mulberry32 for its whole
+ *  duration, explicitly covering "every helper outside this class, and
+ *  textures.js on top". Every painter draws from that one seeded stream, and
+ *  so does three — `generateUUID()` spends four draws per object, and a
+ *  Texture costs one UUID for itself and one for its Source.
+ *
+ *  So CREATING A TEXTURE DURING A WORLD BUILD ADVANCES THE STREAM, and every
+ *  placement after it lands somewhere else. Measured when this feature first
+ *  landed: 15 extra draws on FALKEN RIDGE moved the fence count 28 -> 23, the
+ *  tyre stacks 3 -> 2 and every carpet-foliage instance count, and
+ *  `test-shortcut` went red — the car drove 2603 u out past a rim wall that
+ *  holds it at 1309 u on base. Nothing was wrong with the maps; they simply
+ *  made the dice land differently.
+ *
+ *  These maps are the same on every world and must cost the world nothing, so
+ *  they are built against a PRIVATE stream and the seeded one is left exactly
+ *  where it was. Same swap-and-restore shape as `withSeed` in track.js,
+ *  including the `finally`.
+ */
+function offWorldRng(fn) {
+  const real = Math.random;
+  let a = 0x9e3779b9;                       // fixed seed: the maps never vary
+  Math.random = () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  try { return fn(); } finally { Math.random = real; }
+}
+
+const _surfaceMaps = new Map();
+export function surfaceMaps(kind) {
+  if (_surfaceMaps.has(kind)) return _surfaceMaps.get(kind);
+  const G = SURFACE_GRAIN[kind];
+  if (!G) return { normalMap: null, roughnessMap: null, aoMap: null };
+  const out = offWorldRng(() => {
+    const H = heightField(G.res, { seed: 1, ...G.field });
+    return {
+      normalMap: G.strength > 0 ? normalFromHeight(H, G.res, G.strength) : null,
+      roughnessMap: roughnessFromHeight(H, G.res, G.rough),
+      aoMap: aoFromHeight(H, G.res, G.ao),
+    };
+  });
+  // memoised across levels — disposeSubtree must not free these
+  for (const t of Object.values(out)) if (t) t.userData.shared = true;
+  _surfaceMaps.set(kind, out);
+  return out;
+}
+
+/** Hang a kind's maps on a material and TIE THEM TO THE ALBEDO'S TILING.
+ *
+ *  This last part is the whole job. A derived map that does not repeat exactly
+ *  as the albedo does is worse than no map: the ground's colour repeats
+ *  `SIZE / UNITS_PER_TILE` times across the terrain, and a normal or AO map
+ *  left at 1x stretches one texel of relief over the entire world, lighting the
+ *  whole surface as a single smooth dome.
+ *
+ *  AND TILING CANNOT LIVE ON A SHARED TEXTURE. `surfaceMaps` memoises one map
+ *  set per kind, but `repeat` is sampler state on the texture object, not on
+ *  the material — so pointing two materials at one memoised map and setting
+ *  `repeat` for each in turn leaves BOTH on whichever was written last. That is
+ *  not hypothetical: the near ground tiles 50.29x and the far ground 32x on
+ *  PINE VALLEY, and the first cut of this silently gave both 32x (caught by
+ *  tools-scratch/surfcheck.mjs, which is why that probe exists).
+ *
+ *  So each distinct tiling gets its own CLONE, memoised by tiling. A clone is
+ *  nearly free: `Texture.clone()` shares `source`, and three keys its GPU
+ *  uploads by source, so every clone of a map reuses the one upload and only
+ *  the sampler state differs. The set of distinct tilings is tiny and fixed
+ *  (road and cliff at 1x, the two ground patches at theirs), so the cache is
+ *  bounded and every later world reuses it.
+ *
+ *  `aoMap.channel = 0` because three defaults AO to UV set 1 and nothing in
+ *  this game builds a second UV set — an aoMap on channel 1 here is sampled at
+ *  (0,0) for every vertex, which is a flat tint, not occlusion.
+ */
+const _tiledMaps = new Map();
+
+/** DETAIL LEVEL, DECIDED ONCE — never toggled while a world is up.
+ *
+ *  Measured cost of the full set, CANYON RUN, three alternating runs against
+ *  pristine on a second port: frame p50 457.5 -> 503.5 ms, +10%, +6 textures,
+ *  programs unchanged. That is SwiftShader, the pessimal case — it runs texture
+ *  fetches on the CPU, and the mapped build in that comparison also carried 3%
+ *  FEWER triangles, so the figure is if anything an overstatement. It is not a
+ *  phone number and must not be quoted as one.
+ *
+ *  THIS IS A BUILD-TIME SWITCH AND THAT IS NOT AN ACCIDENT. `_autoQuality` in
+ *  main.js already learned this the expensive way: its note records that
+ *  switching the sun's shadow off mid-race "rewrites every material's program
+ *  cache key, so three recompiles the ENTIRE scene inside one render call —
+ *  measured at 1.2 s of dead screen". Adding or removing a normalMap changes
+ *  the same defines. So this is read when a world is BUILT and left alone; a
+ *  quality step may never reach in and flip it.
+ *
+ *  `?surfacedetail=0` turns the whole set off, which is how to A/B the cost on
+ *  a real device without a code change.
+ */
+let _surfaceDetail = 1;
+try {
+  const q = new URLSearchParams(location.search).get('surfacedetail');
+  if (q != null) _surfaceDetail = Math.max(0, Math.min(1, Number(q) || 0));
+} catch { /* no location (headless module import) — keep the default */ }
+
+/** Set the surface-map detail level. MUST be called before a world is built;
+ *  calling it with a world up does nothing to that world's materials. */
+export function setSurfaceDetail(level) {
+  _surfaceDetail = Math.max(0, Math.min(1, Number(level) || 0));
+  _tiledMaps.clear();
+}
+
+export function applySurfaceMaps(mat, kind, opts = {}) {
+  if (!_surfaceDetail) return mat;
+  const base = surfaceMaps(kind);
+  const src = mat.map;
+  if (!src) return mat;               // nothing to match: leave the material alone
+  const key = `${kind}|${src.repeat.x},${src.repeat.y}|${src.offset.x},${src.offset.y}`
+    + `|${src.wrapS},${src.wrapT}|${src.rotation}|${src.center.x},${src.center.y}`;
+  let set = _tiledMaps.get(key);
+  if (!set) set = offWorldRng(() => {
+    const tile = (t) => {
+      if (!t) return null;
+      // the base maps are already RepeatWrapping at 1x; an albedo that matches
+      // needs no clone at all
+      const same = src.repeat.x === 1 && src.repeat.y === 1
+        && src.offset.x === 0 && src.offset.y === 0
+        && src.wrapS === t.wrapS && src.wrapT === t.wrapT && src.rotation === 0;
+      const c = same ? t : t.clone();
+      if (!same) {
+        c.wrapS = src.wrapS; c.wrapT = src.wrapT;
+        c.repeat.copy(src.repeat); c.offset.copy(src.offset);
+        c.center.copy(src.center); c.rotation = src.rotation;
+        c.needsUpdate = true;         // sampler state changed on a fresh object
+        c.userData.shared = true;     // memoised below; disposeSubtree must skip it
+      }
+      return c;
+    };
+    const made = { normalMap: tile(base.normalMap), roughnessMap: tile(base.roughnessMap),
+      aoMap: tile(base.aoMap) };
+    if (made.aoMap) made.aoMap.channel = 0;
+    _tiledMaps.set(key, made);
+    return made;
+  });
+  if (set.normalMap) {
+    mat.normalMap = set.normalMap;
+    mat.normalScale = new THREE.Vector2(opts.normalScale ?? 1, opts.normalScale ?? 1);
+  }
+  if (set.roughnessMap) mat.roughnessMap = set.roughnessMap;
+  if (set.aoMap) {
+    mat.aoMap = set.aoMap;
+    mat.aoMapIntensity = opts.aoIntensity ?? 1;
+  }
+  return mat;
+}
+
 /** Soft round contact-shadow decal (black core fading to transparent) shared
  *  by every fake-AO quad laid under trees / rocks / huts / props. */
 let _contactShadowTex = null;
