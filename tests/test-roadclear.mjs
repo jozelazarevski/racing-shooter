@@ -68,11 +68,33 @@ const KNOWN_BARE = {
   'RED CENTRE RUN': { max: 6.0, why: 'gantry cabin/braces: tower spot is scored by a FLAT _clearsRoad, which cannot see a leg passing at the cabin\'s own height 10 u up' },
   'HILLTOWN STACK': { max: 7.0, why: 'a Dodecahedron rock, builder unidentified (colours are computed, so grep will not find it)' },
 };
-// Counted as RUNS, and each stretch is found from both sides, so the two
-// clashes on MOUNTAIN TO SEA are four runs and the one on SEA CLIFF RUN is two.
+// Counted as RUNS, and each stretch is found from both sides.
+//
+// r440 SHRANK THIS. `_planOverpasses` fired only on a true segment
+// intersection, so a near-parallel pass registered no crossing and got no
+// deck, no ramp and no clearance solve; it now registers a pass that comes
+// within 18 u with under 6 u of height between the legs, which is this law's
+// own test. Measured here, pristine -> after:
+//
+//   MOUNTAIN TO SEA   2 stretches, 4.93 u apart / 0.07 u dy  ->  none
+//   SEA CLIFF RUN     2 stretches, 6.60 u apart / 3.71 u dy  ->  1 at
+//                     13.36 u / 3.88 u
+//
+// The MOUNTAIN TO SEA entry was ALSO STALE at 4 while the world measured 2 —
+// the pin had not been re-measured after whatever changed that lap, which is
+// the failure mode this list exists to prevent and did not.
+//
+// SEA CLIFF RUN's remaining one is the RAMP'S TAPERING END, not the crossing:
+// the deck wins 11.27 u over the other leg at the closest approach (548/669)
+// and the lift falls to zero by sample 558, while the legs are still 13.36 u
+// apart — inside 18 but no longer sharing much, 4.64 u of combined width
+// against 11.5 u before. The deeper fix is to hold the lift across the whole
+// EXTENT of a near-parallel pass instead of peaking at its closest approach,
+// which means teaching `bump` about corridors rather than points; that is a
+// change to the solver every overpass world shares, so it is measured and
+// attempted on its own, not bolted onto this one.
 const KNOWN_STACKED = {
-  'SEA CLIFF RUN': 2,        // 538-566 <-> 658-685, 1.91 u apart, 1.08-2.36 u dy
-  'MOUNTAIN TO SEA': 4,      // 135-154 <-> 356-371, and 418-434 <-> 631-647
+  'SEA CLIFF RUN': 1,        // 555+3, 13.36 u apart / 3.88 u dy — ramp-end taper
 };
 
 const page = await browser.newPage({ viewport: { width: 640, height: 400 } });

@@ -10201,6 +10201,68 @@ export class Track {
         j += 30;
       }
     }
+    // AND A NEAR-PARALLEL PASS IS A CROSSING THE SWEEP ABOVE CANNOT SEE.
+    //
+    // That sweep fires only on a TRUE SEGMENT INTERSECTION — `t` and `u` both
+    // inside [0,1]. Two legs that run alongside one another and never quite
+    // cross produce no intersection, and therefore no deck, no ramp and no
+    // clearance solve: the carriageways simply interpenetrate. Measured on
+    // SEA CLIFF RUN before this: samples 541-557 pass over 663-677 for ~147 u
+    // of lap with the centrelines down to 6.5 u apart and only 3.71 u of
+    // height between them — too little to drive under (7.4 asks 6.4 u of
+    // soffit) and too much to lie flat, so one road's edge cuts a ledge
+    // through the other's surface. `tool-overlap-census` called it 0% bridged
+    // while MOUNTAIN TO SEA's equivalent, which does intersect, was 100%.
+    //
+    // THE TWO THRESHOLDS ARE THE CENSUS'S OWN, deliberately. 18 u is
+    // 2 x ROAD_HALF, the distance at which two centrelines stop sharing
+    // tarmac; 6 u is the height under which it calls them level. Matching them
+    // makes this builder responsible for exactly what that gate measures,
+    // rather than letting the two drift apart — which is how this defect
+    // survived: the census could see it and nothing was looking for it here.
+    //
+    // CLOSEST APPROACH FIRST, not first-qualifying. The crossing point is
+    // where the clearance has to be won, so candidates are collected and taken
+    // in order of how close they come, each one suppressing its own
+    // neighbourhood. Taking them in index order would anchor the deck at the
+    // near end of a 147 u pass and solve for the wrong station.
+    const NEAR2 = 18 * 18;            // 2 x ROAD_HALF, squared
+    const LEVEL = 6;                  // under this they are at the same height
+    const cand = [];
+    for (let i = 0; i < N; i++) {
+      let best = Infinity, bj = -1;
+      for (let j = 0; j < N; j++) {
+        // 60, NOT the 40 the intersection sweep uses, because a TIGHT HAIRPIN
+        // brings a leg back within 18 u of itself 40-60 samples later and that
+        // is the switchback doing its job, not two carriageways sharing
+        // ground. 60 is also `tool-overlap-census`'s own lap-distance floor,
+        // so the builder and the gate agree on what counts as a second leg.
+        // Measured across all eight overpass worlds, 40 and 60 give the same
+        // crossings today — every pass this finds is 121 samples apart or
+        // more. The floor is the guard against the hairpin case arriving
+        // later, not a fix for one on the roster now.
+        if (this._circDist(i, j) < 60) continue;      // its own neighbourhood
+        const a = this.center[i], c = this.center[j];
+        const dx = a.x - c.x, dz = a.z - c.z;
+        const d2v = dx * dx + dz * dz;
+        if (d2v < best) { best = d2v; bj = j; }
+      }
+      if (bj < 0 || best >= NEAR2) continue;
+      if (Math.abs(this.center[i].y - this.center[bj].y) >= LEVEL) continue;
+      cand.push({ i, j: bj, d2: best });
+    }
+    cand.sort((a, c) => a.d2 - c.d2);
+    for (const q of cand) {
+      // already carried by a crossing, in either order — the same encounter is
+      // found once from each leg, and an intersection found above may already
+      // own this ground
+      if (this._overpasses.some((o) =>
+        (this._circDist(q.i, o.ia) < 30 && this._circDist(q.j, o.ib) < 30)
+        || (this._circDist(q.i, o.ib) < 30 && this._circDist(q.j, o.ia) < 30))) continue;
+      const a = this.center[q.i], c = this.center[q.j];
+      this._overpasses.push({ ia: q.i, ib: q.j,
+        x: (a.x + c.x) / 2, z: (a.z + c.z) / 2 });
+    }
     if (!this._overpasses.length) return;
     // Alternate which leg flies (the sketch's up/down arrows), then bake the
     // rise. Both halves of that used to be wrong, and MOUNTAIN TO SEA — nine
