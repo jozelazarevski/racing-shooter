@@ -1,6 +1,6 @@
 # HANDOVER — read this before touching anything
 
-State at handover: `main` = r439, deployed and live, tree clean.
+State at handover: `main` = r440, deployed and live, tree clean.
 Live: https://jozelazarevski.github.io/racing-shooter/
 
 ## THE ONE DEFECT THIS REPO KEEPS SHIPPING
@@ -75,8 +75,18 @@ builder (8872 and 8895 against 8898). Swept over eleven worlds, no regressions:
 adding to it needs a name, a measured number and a reason, and raising
 `MAXOPENRUN` instead would hide the next one on every world at once.
 
-### 3. SEA CLIFF RUN (level 60) — 80 u of road stacked on road
-Measured, specific, untouched:
+### 3. MOSTLY DONE (r440). SEA CLIFF RUN — road stacked on road
+`_planOverpasses` now registers NEAR-PARALLEL passes, not only true segment
+intersections, so the clearance solver reaches them. Roster-wide the sustained
+at-grade overlaps went **2 worlds -> 0**; MOUNTAIN TO SEA (which the census
+called "100% bridged" while carrying a 0.07 u dy overlap — read that column as
+"a crossing is nearby", nothing more) is clean, and SEA CLIFF RUN is down from
+2 stretches at 6.60 u apart to 1 at 13.36 u. See the r440 entry for the
+remainder and the shape of the fix for it: a pass is a CORRIDOR and `bump`
+only knows points.
+
+The original measurement, kept because the numbers moved and the next person
+should see both:
 - samples **530-566 run directly over 655-682**
 - centreline gap falls to **1.91 u**; under 18 u for ~80 u of lap
 - vertical separation only 1.48-6.35 u
@@ -4170,6 +4180,104 @@ at 1.5 u/s on the pristine base — the pace law, 4 u/s, is the shortcut
 detector and is untouched); test-climb / wedge-recovery / roadclear reds
 did not reproduce (noise); floats/on-road roster sweeps track base
 world-for-world.
+
+## r440 — A NEAR-PARALLEL PASS IS A CROSSING, AND NOTHING WAS LOOKING FOR ONE
+
+HANDOVER item 3, measured, fixed, and one finding that is bigger than the
+world it was found on.
+
+`_planOverpasses` found crossings with a strict SEGMENT-INTERSECTION test —
+`t` and `u` both inside [0,1]. Two legs of a lap that run alongside each other
+and never quite cross produce no intersection, so they got no deck, no ramp and
+no clearance solve at all, and the carriageways simply interpenetrated. On SEA
+CLIFF RUN: samples 541-557 passing over 663-677 for ~147 u of lap, centrelines
+down to 6.5 u apart where 18 u (2 x ROAD_HALF) is what two roads need not to
+share tarmac, with 3.71 u of height between them — too little to drive under
+(7.4 asks 6.4 u of soffit), too much to lie flat. One road's edge cut a ledge
+through the other's surface for the length of it.
+
+Near-parallel passes now register as crossings and the existing solver — which
+is good, and was never the problem — decks and ramps them like any other.
+
+### THE THRESHOLDS ARE THE GATE'S OWN, DELIBERATELY
+
+18 u apart and under 6 u of height is exactly what `tool-overlap-census` and
+LAW 4 of `test-roadclear` call a clash. Matching them makes the builder
+responsible for precisely the thing the gate measures. That alignment is the
+actual lesson here: **the census could see this defect for several releases and
+nothing in the builder was looking for it.** A gate that measures something no
+builder is accountable for will report it forever.
+
+Two details that are not decoration. The lap-distance floor is 60, not the
+intersection sweep's 40, because a tight hairpin brings a leg back within 18 u
+of itself 40-60 samples later and that is the switchback working — 60 is the
+census's own floor. And candidates are taken CLOSEST-APPROACH FIRST rather than
+in index order: the crossing point is where the clearance has to be won, and
+anchoring the deck at the near end of a 147 u pass solves for the wrong
+station.
+
+### RESULTS
+
+Roster-wide, `tool-overlap-census`:
+
+    2 worlds with sustained at-grade corridor overlaps  ->  0
+
+    SEA CLIFF RUN    crossings [11.33] -> [11.33, 11.27]
+                     LAW 4: 2 stretches 6.60 u apart / 3.71 u dy
+                            -> 1 stretch 13.36 u / 3.88 u
+    MOUNTAIN TO SEA  crossings 9 -> 10
+                     LAW 4: 2 stretches 4.93 u apart / 0.07 u dy -> NONE
+                     grade p90 8% unchanged, max 22% -> 24% (the cap)
+
+The other six overpass worlds — BRIDGE RUN, OLIVE CROSSING, CLIFF KNOT,
+CROSSOVER RING, FALKEN RIDGE, OLIVE PASS — are byte-identical on
+`tools-scratch/gaps.mjs`. No crossing anywhere is under 6 u or over 14 u.
+
+### "% BRIDGED" MEANS A CROSSING IS NEAR, NOT THAT CLEARANCE WAS WON
+
+MOUNTAIN TO SEA was not supposed to be in this at all. `tool-overlap-census`
+reported its overlaps **100% bridged** and SEA CLIFF RUN's **0%**, and that
+column is why the handover named only one world. It is misleading: `covered()`
+asks whether an overpass lies within `o.half + 6` samples of the clash, which
+is a question about INDEX PROXIMITY, not about height. MOUNTAIN TO SEA's
+"bridged" stretch measured 4.93 u apart with **0.07 u** between the legs —
+two carriageways in the same air, beside a crossing that was doing nothing for
+them. The tenth crossing this release adds is that stretch, and it is the
+closest pass on the world, closer than any of the nine that were found.
+
+Read that column as "a crossing is nearby" and nothing more.
+
+### AND THE PIN THAT EXISTS TO CATCH DRIFT HAD DRIFTED
+
+LAW 4 pinned MOUNTAIN TO SEA at 4 runs. On pristine `main` it measures 2. The
+world changed under the pin at some point and the pin was never re-measured, so
+the suite had been red on that line for however long — the exact failure mode
+`KNOWN_STACKED` exists to prevent. Both entries are now re-measured:
+MOUNTAIN TO SEA removed, SEA CLIFF RUN 2 -> 1, each with its number.
+
+### WHAT IS LEFT, AND THE SHAPE OF THE NEXT FIX
+
+SEA CLIFF RUN keeps ONE 3-sample stretch, at 13.36 u apart and 3.88 u of
+height — against 6.60 u and 3.71 u before, so the separation doubled and the
+shared width fell from 11.5 u to 4.64 u. It is not the crossing: the deck wins
+11.27 u at the closest approach and the lift has tapered to zero by sample 558
+while the legs are still inside 18 u.
+
+A near-parallel pass is a CORRIDOR, not a point, and `bump` only knows how to
+raise a raised cosine around one station. Holding the lift across the whole
+extent of a pass is the fix, and it is a change to the solver that every
+overpass world shares — so it gets measured and attempted on its own, against
+`gaps.mjs` on all eight, rather than bolted onto this one. Do not raise
+`MAXOPENRUN`-style thresholds to make the residue disappear.
+
+### GATES
+
+Only `test-roadclear` moved: **5 FAILED -> 3**, and the three that remain are
+the pre-existing LAW 1 bare-intrusion findings (PINE VALLEY 3.51 u, ESTONIA
+CRESTS 3.18 u, MOUNTAIN TO SEA 34.41 u), byte-identical to pristine.
+`test-cornerwalls` 39/1, `test-mountainrun` 15/6, `test-tunnels` 9 FAILED,
+`test-carriageway` and `test-edgerails` 18/6 are all IDENTICAL on pristine
+`origin/main` served on 8930 — pre-existing, none of them touched by this.
 
 ## r439 — THE SURFACES GET A FORM, NOT JUST A COLOUR
 
